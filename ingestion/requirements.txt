@@ -1,0 +1,2 @@
+psycopg[binary]==3.2.3
+geonamescache==3.0.2
