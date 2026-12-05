@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: loopcv
+      POSTGRES_PASSWORD: loopcv
+      POSTGRES_DB: loopcv
+    ports:
+      # 5433 on the host, so it doesn't clash with a locally installed Postgres on 5432.
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # *.sql files here run once, when the volume is first created.
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loopcv -d loopcv"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # Runs once: loads jobs.json into Postgres, then exits.
+  ingestion:
+    build: ./ingestion
+    environment:
+      DATABASE_URL: postgresql://loopcv:loopcv@postgres:5432/loopcv
+    volumes:
+      - ./jobs.json:/data/jobs.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
