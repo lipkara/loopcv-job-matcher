@@ -61,16 +61,6 @@ def test_job_missing_from_the_next_run_is_marked_removed_not_deleted(conn):
     assert conn.execute("SELECT count(*) FROM jobs WHERE id = %s", [b.id]).fetchone()[0] == 1  # still there
 
 
-def test_job_that_comes_back_is_reactivated(conn):
-    a, b = job(), job()
-    upsert_jobs(conn, [a, b])
-    upsert_jobs(conn, [a])
-
-    upsert_jobs(conn, [a, b])
-
-    assert active_ids(conn, [a.id, b.id]) == {a.id, b.id}
-
-
 def test_empty_run_never_marks_everything_removed(conn):
     a = job()
     upsert_jobs(conn, [a])

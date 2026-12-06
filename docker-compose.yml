@@ -18,6 +18,24 @@ services:
       timeout: 3s
       retries: 20
 
+  # The apply queue (BullMQ).
+  redis:
+    image: redis:7-alpine
+    # Every write goes to an append-only file, so queued applications survive a restart or a crash.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      # 6380 on the host, so it doesn't clash with a locally installed Redis on 6379.
+      - "6380:6379"
+    volumes:
+      # A named volume like Postgres': `docker compose down` keeps both, `down -v` empties both. Without it
+      # Redis would start empty and the applications still in progress would stay "queued" with no job.
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
   # Runs once: loads jobs.json into Postgres, then exits.
   ingestion:
     build: ./ingestion
@@ -29,5 +47,39 @@ services:
       postgres:
         condition: service_healthy
 
+  # The HTTP API. Starts only after the jobs are loaded; if the worker fails, the API doesn't start.
+  api:
+    build: ./api
+    environment:
+      DATABASE_URL: postgresql://loopcv:loopcv@postgres:5432/loopcv
+      REDIS_URL: redis://redis:6379
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ingestion:
+        condition: service_completed_successfully
+
+  # Applies to the queued jobs, 5 at a time. Same image as the API, another entry point.
+  applier:
+    build: ./api
+    command: ["node", "src/worker.js"]
+    environment:
+      DATABASE_URL: postgresql://loopcv:loopcv@postgres:5432/loopcv
+      REDIS_URL: redis://redis:6379
+      APPLY_CONCURRENCY: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ingestion:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:
+  redisdata:

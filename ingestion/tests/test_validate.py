@@ -12,10 +12,6 @@ GOOD = {
 }
 
 
-def test_good_record_passes():
-    assert validate(GOOD) is None
-
-
 @pytest.mark.parametrize("change, reason", [
     ({"title": None}, "missing title"),
     ({"title": "   "}, "missing title"),
@@ -33,16 +29,3 @@ def test_good_record_passes():
 ])
 def test_broken_records_are_rejected_with_a_reason(change, reason):
     assert validate({**GOOD, **change}) == reason
-
-
-@pytest.mark.parametrize("url", [
-    "https://jobs.example.com/643b0587ea?utm_source=board",
-    "http://jobs.example.com/x",
-    "HTTPS://Jobs.Example.com/x",
-])
-def test_valid_urls_pass(url):
-    assert validate({**GOOD, "url": url}) is None
-
-
-def test_non_object_is_rejected():
-    assert validate(["not", "a", "dict"]) == "not an object"

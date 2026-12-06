@@ -1,223 +1,169 @@
 # Loopcv take-home: job ingestion, matching and fair apply queue
 
-> Work in progress. Sections are filled in as each part is built.
+A Python worker loads `jobs.json` into Postgres. A Node/Express API saves a user's preferences, returns the
+matching jobs, and queues applications on a fair BullMQ queue that a separate worker processes.
 
-## How to run
+## Run
 
 ```bash
 docker compose up --build
 ```
 
-Postgres starts first, and the ingestion worker waits until it is healthy, loads `jobs.json` once, then exits.
-Postgres is exposed on host port **5433** (not 5432), to avoid clashing with a local install:
-`psql postgresql://loopcv:loopcv@localhost:5433/loopcv`.
+This starts Postgres (host port 5433) and Redis (6380), then the ingestion worker, which loads `jobs.json` and
+exits. Once it has succeeded, the API starts on http://localhost:3000, and so does the `applier` worker.
 
-Run the ingestion tests locally:
+```bash
+curl -X POST localhost:3000/users/demo/preferences -H 'Content-Type: application/json' \
+  -d '{"titles": ["backend engineer"], "locations": [{"city": "Athens", "country": "GR"}], "remote": true}'
+curl 'localhost:3000/users/demo/matches?limit=3'
+curl -X POST localhost:3000/users/demo/apply-runs
+curl localhost:3000/users/demo/applications
+docker compose logs -f applier
+```
+
+Postman: import `api/postman/loopcv-api.postman_collection.json` and use **Run collection**.
+
+Tests (the database and queue tests need the Docker Postgres and Redis, and are skipped without them):
 
 ```bash
 cd ingestion
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest
+
+cd ../api
+npm install
+npm test
 ```
 
-Reset the database (the schema in `db/` only runs on an empty volume):
+`docker compose down -v` empties Postgres and Redis. The schema in `db/` only runs on an empty volume.
 
-```bash
-docker compose down -v
-```
+## Part 1: Ingestion (Python)
 
-## Part 1: Ingestion worker (Python)
+`jobs.json` → validate → normalize → dedupe → upsert into `jobs` (`ingestion/app/`). Of 5,000 records, 160 are
+broken and 836 are duplicates, which leaves 4,004 jobs. Every description says "We are hiring a *Role*…", and all
+4,840 valid titles normalize to that role (`tests/test_dataset.py`).
 
-Pipeline: `jobs.json` → **validate** → **normalize** → **dedupe** → **upsert into Postgres**.
-
-| File | Job |
-|---|---|
-| `ingestion/app/validate.py` | Rejects unusable records and returns a reason, which is logged |
-| `ingestion/app/normalize.py` | Rule-based cleanup of title, location and URL |
-| `ingestion/app/dedup.py` | Groups duplicate postings and keeps the earliest |
-| `ingestion/app/db.py` | Upserts into the `jobs` table (`db/01_jobs.sql`) |
-| `ingestion/app/main.py` | Wires the steps together and logs a summary |
-
-### What the data looked like (profiled before writing any rules)
-
-- 5,000 records, 6 cities, 10 companies, 12 distinct roles.
-- **160 broken records**: 66 missing or blank titles, 35 missing companies, 33 with `location: 12345`,
-  10 `posted_at: null`, 9 impossible dates (`2026-13-45`) and 7 relative dates (`"yesterday"`).
-- **Titles**: the role is always written in full. The noise around it is a fixed set:
-  seniority (`Jr.`, `Sr.`, `Mid-level`, `Lead`, `Principal`), gender tags (`(m/f/d)`, `(f/m/x)`),
-  remote and hybrid markers, `[Athens]`, `!!!`, `- URGENT`, random casing and extra spaces.
-- **Locations** come in four formats: `"Berlin"`, `"Berlin, DE"`, `"Remote (Berlin)"`, and
-  `{city, country, lat, lon}`.
-- **Duplicates**: 739 postings share a URL with another one once `?utm_source=...` is removed.
-  Within each such group the title noise and the date differ slightly, and the dates are always 0–1 days apart.
-
-### Validation
-
-**Rule of thumb:** reject a record only if a later step can't work without that field. Everything else is kept.
-
-| Rule | Why | Trade-off |
+| Choice | Why | Trade-off |
 |---|---|---|
-| `id` required | Identifies the posting in storage, logs and merged duplicates | None (all records have one) |
-| `title` required, not blank | No role means nothing to match or deduplicate | Titles that are only noise (`Senior !!!`) are dropped too |
-| `company` required | Duplicates are defined per company | A real job with a missing company is lost (35 records) |
-| `url` must be an http(s) link | It's where the application is sent | A posting with a malformed link is dropped, even if the rest is fine |
-| `location` is a non-blank string, or an object with a city | Needed for matching and deduplication | `"Remote"` with no city passes, but can't be matched by city |
-| `posted_at` must be an exact date | The duplicate time window needs a real date | 26 jobs lost (0.5%), including `"yesterday"`, which a scrape date could have resolved |
-| `salary` and `description` not checked | Nothing depends on them | Bad values are stored as they are |
-| Skip and log, never stop the run | About 3% of records are broken, and one bad record shouldn't block the rest | Rejected records exist only in the logs, not in a table you can query |
-| Fail the run (exit code 1) if the file isn't a JSON list or has no valid record | A broken export that stores nothing must not look like a successful run to a scheduler or CI | A feed that is genuinely empty is reported as a failure too |
-| Report the first failing rule only | The record is dropped either way | A record with several problems shows only one reason |
+| Reject a record only when a later step needs the missing field, log the reason, and go on | One bad record shouldn't block the rest | Rejected records exist only in the logs |
+| Fail the run if the file isn't a list or has no valid record | A broken export must not look like a successful run | A genuinely empty feed fails too |
+| Title = the role before the first separator (` - `, `\|`, `,`); of the rest, known noise is dropped and anything else is kept in `title_qualifiers` | Noise is recognised by its position, not by word lists that only fit this file | Wrong when the role comes second (`Engineer - Backend`) |
+| Seniority only from a leading word; no word → `NULL`, not `mid` | `Tech Lead` stays a role, and the data doesn't guess | 536 jobs have no level |
+| Locations parsed by shape and looked up in GeoNames, offline; an unknown country hint stops the guess | Any city works, and wrong coordinates are worse than none (`Paris, TX` is not France) | Towns under 15,000 people get no coordinates |
+| Duplicate = the same URL without `utm_*`, or the same company + title + seniority + location within 1 day of the first posting | 1 day is the smallest window that catches every same-URL duplicate | Reposts more than a day apart with a new URL aren't caught |
+| Keep the earliest copy; it is remote if any copy says so | The original posting, without losing the remote flag (34 jobs) | Other fields come from the earliest copy only |
+| Upsert by id; jobs missing from the next run get `removed_at` instead of being deleted; an empty run marks nothing | Re-running is safe, and applications keep pointing at real rows | Every reader filters on `removed_at IS NULL` |
+| Salary stored as text | It comes in four formats, and nothing uses it | No salary filter |
 
-### Decisions
-- **The rules must not depend on the exact values in this file.** A first version used word lists and a
-  6-city table taken from `jobs.json`. It worked on this file but failed on the next one, so it was
-  rewritten around two principles:
-  - recognise noise by its **position**, not its words;
-  - an unknown value may **blank out one field, but never crash the run**. The first version crashed on
-    `"Berlin, Germany"`, because `Germany` doesn't fit a 2-letter country column.
-- **Title normalization** splits a title into a **role** and **extras**, and only the role becomes
-  `normalized_title`:
+## Part 2: API (Node.js + Express)
 
-  ```
-  "Sr. Backend Eng (Python) - Remote"
-     role:   "Sr. Backend Eng"        → normalized_title "backend engineer", seniority "senior"
-     extras: "Python", "Remote"       → title_qualifiers ["python"], is_remote true
-  ```
+| Endpoint | Does |
+|---|---|
+| `POST /users/:id/preferences` | Validates and saves the user's preferences, replacing earlier ones |
+| `GET /users/:id/matches?page=&limit=` | Matching active jobs, newest first (`limit` 20 by default, at most 100) |
+| `GET /titles`, `GET /cities` | The titles and cities a user can choose |
 
-  1. **Role** = what comes before the first separator (` - `, ` – `, ` | `, `, `), with brackets removed.
-     **Extras** = what's inside `()`/`[]` and after the separator.
-  2. Each extra is sorted, and **unknown extras are kept, not dropped**:
-     - gender tags (`m/f/d`, `w/m/d`) and punctuation (`!!!`) → dropped;
-     - only modifier words (seniority, `remote`/`hybrid`/`on-site`, `urgent`, `100%`) → set `seniority` /
-       `is_remote`, then dropped;
-     - anything else → kept in `title_qualifiers` (`payments`, `python`, `immediate start`).
-  3. **Inside the role, modifiers only count at the start:**
-     - `Senior Staff Backend Engineer` → seniority `staff` (on a general ladder,
-       `intern < junior < mid < senior < staff < lead < principal`, the highest wins);
-     - but `Tech Lead` keeps "lead" as part of the role;
-     - a short protected list covers role names that *begin* with a modifier word: `lead generation`,
-       `mid-market`, `remote sensing`;
-     - interns are also recognised at the end (`Data Analyst Intern`), where they are usually written.
-  4. Strip punctuation, join two-word spellings (`front end` → `frontend`), expand common abbreviations
-     (`eng` → `engineer`, `swe` → `software engineer`, `ml` → `machine learning`), and collapse a repeated
-     word (`SRE Engineer` → `site reliability engineer`).
+```json
+{ "titles": ["backend engineer"], "seniority": ["senior"],
+  "locations": [{ "city": "Athens", "country": "GR" }, { "city": "Thessaloniki", "country": "GR" }],
+  "near": { "lat": 40.85, "lon": 25.87, "radius_km": 350 }, "remote": true }
+```
 
-  | Choice | Why | Trade-off |
-  |---|---|---|
-  | Role = text before the first separator | Removes any future qualifier (`- Immediate Start`) without a word list | Wrong when the role comes second (`Engineer - Backend` → `engineer`) or in reversed titles (`Manager, Customer Success` → `manager`). The rest is still kept as a qualifier |
-  | Unknown extras are kept as `title_qualifiers` | Don't throw away tech or team information (`python`, `payments`) | A new kind of noise ends up as a qualifier, though never in the main title |
-  | Qualifiers are **not** part of the duplicate key | The brief allows "small differences in title": one copy adding `(Python)` shouldn't split duplicates | `Backend Engineer, Payments` and `Backend Engineer, Identity` at the same company, city and day still merge |
-  | `[Athens]` kept as a qualifier, not recognised as a place | Tested: place-name lookup misfires on `Mobile` (Alabama), `iOS`, `SQL`, `Rust`, `AI` (Anguilla), `ML` (Mali). The `location` field stays the source of truth | Location tags show up as qualifiers (360 jobs in this file) |
-  | Seniority only as a leading modifier, plus a small protected list | Fixes `Tech Lead` and `Lead Generation Specialist` | The protected list needs upkeep, and `Staff Accountant` still reads as level `staff` |
-  | No seniority word → `seniority` is `NULL`, not `mid` | The title doesn't say, so the data shouldn't guess | 536 of 4,004 jobs have no level; matching must decide whether they count for a user who wants e.g. `senior` |
-  | Conservative abbreviations | Only expansions that are always right | `pm` (product or project?) isn't expanded, and synonyms like developer ↔ engineer stay different |
+A job matches when it is active, its title is in `titles`, its level is in `seniority` (or it has no level), and
+it is **in one of the cities, or within `radius_km` of `near`, or remote** (if `remote` is true). `titles` is
+required, plus at least one of `locations`, `near` or `remote: true`. Errors: 400 for an invalid request or an
+unknown title or city (the valid ones are listed), 404 for a user without preferences.
 
-  - **Check:** every description reads "We are hiring a *Role*…", which gives a free ground truth.
-    All 4,840 valid titles normalize exactly to that role (`tests/test_dataset.py`). After the rewrite,
-    `normalized_title`, `seniority` and `is_remote` are identical for all 4,840 jobs compared with the
-    previous version.
-- **Locations** are normalized to `city`, `country` (ISO code), `region`, `is_remote`, `lat`, `lon`.
-  - The string is parsed by shape: `City`, `City, Country`, `Remote (City)`, `Remote - Region`, `Remote`.
-  - **Regions** (`EU`, `EMEA`, `APAC`, `LATAM`, `Worldwide`, …) are a short closed list, recognised
-    *before* the city lookup and stored in `region`. Some are real place names, so without this step
-    `Remote - APAC` became Apac, Uganda. The region is stored rather than dropped, because "remote in the EU"
-    and "remote in APAC" mean different things to a candidate (time zones, work permits).
-  - **An unrecognised country or state hint stops the guess.** `Paris, TX` keeps `Paris` as text, with no
-    country and no coordinates, instead of becoming Paris, France. Wrong coordinates are worse than none:
-    a radius search would confidently return a job on the wrong continent.
-  - City and country are looked up in **GeoNames**: about 34,000 cities with population ≥ 15,000, plus all
-    countries. It's bundled offline by `geonamescache`, so there are no network calls during ingestion.
-  - Countries are recognised by ISO code, ISO-3 code or name (`DE`, `DEU`, `Germany`). `UK` is the one
-    alias, because the ISO code is `GB`.
-  - Alternative names work too (`Lisboa` → Lisbon). Accents are removed so a city has one spelling
-    (`Thessaloníki` → `Thessaloniki`).
-  - **Same name in several places:** the given country wins, otherwise the most populous city
-    (`Athens` → Greece, `Athens, US` → Georgia).
-  - Unknown places keep their text as given, with no coordinates.
-  - **Coordinates:** the posting's own `lat`/`lon` win when present, and GeoNames fills them in otherwise.
-    So one city can have two slightly different points, about 1 km apart. That's irrelevant for a radius
-    filter, and the posting's own point may be more precise, such as an office address.
+| Choice | Why | Trade-off |
+|---|---|---|
+| Titles and cities must be values that exist in `jobs` | Matches exactly what Part 1 normalized, and a typo fails loudly | No free text: `Backend Developer` is refused |
+| Several cities, one row each in `preference_locations` | The database refuses the same city twice and removes them with the user | One save writes two tables, in one transaction |
+| `near` is the user's own point (e.g. home), a separate filter from the cities, matched with OR | "In Athens" and "within 350 km of my village" are different questions | To search around a city, the client sends its coordinates |
+| Jobs with no level match any `seniority` filter | Otherwise 536 jobs (13%) disappear only because the title didn't say | A senior may see a junior job |
+| `remote` is opt-in | The user says whether remote jobs count | Region limits on remote jobs are ignored |
+| Haversine distance in plain SQL | No extension needed, fast for thousands of rows | Millions of rows would need PostGIS |
+| Offset pagination ordered by `posted_at DESC, id` | What the brief asks; `id` keeps pages from overlapping | Deep pages get slower |
+| route → controller → service → repository, wired in `createApp()` | Each layer has one job, and tests pass in a database inside a rolled-back transaction | More files than a flat version |
+| Raw SQL with `pg`, request validation with zod | Each query is readable in one place, and a 400 names the field | Queries are written by hand (values always go in as parameters) |
+| No user accounts | The brief has none | Anyone can change any user's preferences |
 
-  | Choice | Why | Trade-off |
-  |---|---|---|
-  | Parse by shape: first part = city, last part = country | Works for any city without listing formats | Middle parts are ignored (`Austin, TX, US` → `TX` lost) |
-  | GeoNames, cities ≥ 15,000 people, offline | Real reference data, no network calls, fast | Small towns are unknown and get no coordinates. A larger file (≥ 1,000) is available |
-  | Biggest city wins when names repeat | Usually what a posting means | Only applies when no country hint is given |
-  | Closed list of region words | Regions aren't cities, and some collide with place names | A region missing from the list is treated as a city name |
-  | Unrecognised hint → no guess | Wrong coordinates are worse than missing ones | A country name GeoNames doesn't know (`Berlin, Deutschland`) also loses its coordinates |
-  | Unknown text kept as the city | Never lose information or crash | Odd values can end up in the `city` column. The gap report lists them |
-- **Gaps are reported, not hidden.** After normalizing, the worker logs cities it couldn't place, and
-  titles seen only once (often leftover noise the rules missed).
-- **Deduplication.** Two postings are the same position if they have:
-  1. the same URL after removing `utm_*` params, **or**
-  2. the same company + normalized title + seniority + location (city, country and region), posted within
-     **1 day** of the group's first posting.
+Rejected: measuring the radius from the average of a city's job coordinates (a distance should be from the user),
+and storing the cities in a `JSONB` column (the database can't check each entry).
 
-  The earliest posting is kept, and all merged ids are stored in `source_ids` for traceability.
-  On `jobs.json`, 836 postings are merged: 760 share a URL, and 76 only match on the key within the window.
-  - **One pass, not pairwise:** postings are sorted by date, and each one is checked against two
-    lookup tables (URL → group, key → latest group). That's O(n log n) instead of comparing every pair (O(n²)).
-  - **The location in the key is city, country *and* region,** so postings without a city don't all
-    look alike: `Remote - EU` and `Remote - APAC` at the same company stay separate.
-  - **A merged job is remote if *any* copy says so.** The rest of its fields come from the earliest
-    copy. The "- Remote" title tag comes and goes between copies of the same posting (78 of 696 groups
-    disagreed), and taking only the earliest copy marked 34 remote jobs as on-site.
-  - **Why 1 day:** it's the smallest window that catches every duplicate with a matching URL.
-    Each extra day only merges postings with *different* URLs:
+## Part 3: Apply runs and the fair queue (BullMQ + Redis)
 
-    | window | unique jobs |
-    |---|---|
-    | 0 days | 4,075 |
-    | **1 day** | **4,004** |
-    | 2 days | 3,945 |
-    | 7 days | 3,668 |
+| Endpoint | Does |
+|---|---|
+| `POST /users/:id/apply-runs` | Queues every match not applied to yet, newest first. **202** `{ "queued": 159, "skipped": 0 }` |
+| `GET /users/:id/applications` | `{ "counts": { "queued", "applied", "failed" }, "applications": [...] }` |
 
-  - The window is measured from the group's *first* posting, not chained. Otherwise reposts one day
-    apart could keep a group growing forever.
-  - **No fuzzy matching.** After the rules, titles match exactly. A fuzzy score would risk merging
-    different roles that look alike, such as `data engineer` and `data scientist`.
+Both answer 404 for a user without preferences. If Redis is down, an apply run answers 503
+`apply queue unavailable`; its applications are marked failed, and the next run queues them again.
 
-  | Choice | Why | Trade-off |
-  |---|---|---|
-  | Same URL = duplicate, no time limit | The same link is the same posting | A board that reuses URLs for new jobs would wrongly merge them |
-  | 1-day window from the group's first posting | Smallest window that catches every same-URL duplicate, and groups can't chain forever | Reposts more than a day apart with a new URL aren't caught. Some of the 76 key-only merges may be separate postings |
-  | Earliest copy kept, remote if any copy says so | The original posting, without losing the remote flag | Other fields (e.g. salary) still come from the earliest copy only |
-  | Company names only lowercased | Enough for this file's 10 clean names | `Acme Corp`, `Acme Corporation` and `ACME GmbH` wouldn't match. Stripping legal suffixes would be a cheap next step |
-  | Duplicates found within one run | Simple: the whole file is in memory | A repost arriving in a later file isn't caught |
-- **Re-running is safe, and the table converges to the current rules.**
-  - Rows are upserted by id (`ON CONFLICT (id) DO UPDATE`), so running twice doesn't duplicate anything.
-  - In the same transaction, active rows that aren't in this run get `removed_at = now()`. These are
-    postings that left the feed, or that a rule change now merges into another posting. A row that comes
-    back is reactivated by the upsert.
-  - **Verified on the real data:** switching to a 2-day window marked 60 rows removed (3,945 active),
-    and switching back reactivated them (4,004 active).
-  - **Readers must filter `WHERE removed_at IS NULL`.** The API's matching queries do.
+The `applier` worker (`api/src/worker.js`) applies to 5 jobs at a time. Each application takes 200–800 ms and
+fails 10% of the time (simulated), with up to 3 attempts: the retries come after 1 s and then 2 s. Every outcome
+is written to the `applications` table.
 
-  | Choice | Why | Trade-off |
-  |---|---|---|
-  | Soft delete (`removed_at`), not `DELETE` | Applications will point at jobs, and a delete would break or erase them. Mistakes are reversible | Removed rows stay in the table, and every reader has to filter them out |
-  | Each input file is a **full snapshot** | Lets one run decide what is still current | A delta feed (only new postings) would mark everything else removed. It would need expiry by age instead |
-  | An empty run marks nothing | An empty file is almost certainly broken, not "all jobs gone" | A truncated but non-empty file would still mark many rows removed. Because it's a soft delete, the next good run reverses it |
-  | One transaction for upsert + mark | The table never shows a half-applied import | One bad row fails the whole run |
-  | Upsert with `executemany` | Simple and fast enough for thousands of rows | For millions of rows, `COPY` into a staging table would be much faster |
-- **Database tests** (`tests/test_db.py`) run against the Docker Postgres inside a transaction that is
-  always rolled back, so they never change real data. They're skipped when Postgres isn't running.
-- **Salary is stored raw.** It comes in four formats (`€60,000`, `40k-55k EUR`, `52000`, `competitive`),
-  and nothing in the brief uses it.
+**Fairness.** BullMQ serves the smallest `priority` first, first in first out among equal ones. Each
+application gets a ticket, and the ticket is its priority:
+
+```
+ticket = max(user's last ticket, clock) + 1
+clock  = ticket of the application that started last
+```
+
+Example: A queues 500 and gets tickets 1–500. After 20 have run, the clock is 20, and B's 5 get tickets 21–25.
+From then on B's applications alternate with A's, so B is done after about 10 more instead of 480. The
+technique is self-clocked fair queuing (Golestani, 1994), the same idea as Linux CFS's `vruntime`.
+
+Measured on the compose stack: `big` queued 1,072, and 3 s later `small` queued 7. `small` was done 2.7 s after
+that, while `big` still had 1,030 queued.
+
+| Option (A queues 500, B queues 5 after 20 have run) | B done after | Why not |
+|---|---|---|
+| First in, first out, one queue | 505 | Exactly what the brief forbids |
+| Round-robin, one queue per user | ~30 | A BullMQ worker listens to one queue: thousands of queues and workers, or a hand-written loop that re-does locks and retries |
+| Round-robin through a dispatcher process | ~30 | One more process with its own state, which can lose jobs if it crashes |
+| BullMQ Pro groups | ~30 | Paid licence |
+| Priority = the user's queue size | ~25 | Shortest first is not fair: a stream of small users starves A |
+| Random priority | 400+ | B's 5 land anywhere among A's 500 |
+| **Tickets as priorities (picked)** | **~30** | An application's place is fixed when it is queued |
+
+| Choice | Why | Trade-off |
+|---|---|---|
+| Tickets as BullMQ priorities on one queue, handed out by Lua scripts in Redis | Fair without a queue per user or a paid library; BullMQ still does locks, retries and backoff; two API instances can't take the same ticket | An application's place is fixed when it is queued |
+| One `INSERT … ON CONFLICT … WHERE status = 'failed'` decides what a run queues; the BullMQ job id is `<user>.<job>` | No double applications, even with two runs at once; failed ones are retried by the next run | An applied job is never applied to again |
+| The `applications` table is the record; Redis only holds pending work | Status is one SQL query | Two stores to keep in step |
+| Write to the database first, then to Redis; if Redis refuses, mark the rows failed and answer 503 | There is never a job without a row | If the API dies between the two writes, rows stay `queued` with no job |
+| The worker is its own process, from the same image as the API | A slow application never holds an HTTP request, and it scales on its own | One more container |
+| A retry keeps its ticket | It goes ahead of newer work | A user whose applications fail often gets a little more of the worker |
+| Reset the tickets whenever the queue is empty, checked after every finished application | Keeps tickets under BullMQ's limit (2,097,151); BullMQ's `drained` event alone fires while jobs are still running | One Redis call per application |
+| Redis on a named volume with an append-only file | `docker compose down` and `up` keep the queued work | Redis writes every change to disk |
+| The API retries a Redis command only once | With Redis down, a 503 in about 0.2 s instead of about 10 s | A short Redis restart gives a 503 |
+
+## Tests
+
+A few tests per part, run against the real Postgres and Redis:
+- **Python:** normalization, deduplication, validation, and safe re-runs.
+- **Node:** saving preferences, the match rule with radius and pagination, fairness with a real BullMQ worker,
+  no double applications, the 503 path, and retries.
 
 ## Use of AI assistants
 
-Claude (Claude Code) was used to profile the dataset and to draft code, tests and this README.
-I reviewed and can explain every part.
+I used Claude (Claude Code):
+- to learn how BullMQ and Redis queues work, and to compare approaches to fairness (round-robin, a dispatcher,
+  priorities, tickets) before choosing one;
+- to profile the dataset;
+- to draft code, tests and this README.
+
+The decisions and the architecture patterns are mine: Claude laid out the options, and I chose between them,
+including the trade-offs and what to leave out. I reviewed every part and can explain and change it.
 
 ## With more time
 
-- Map normalized titles onto an occupation taxonomy (e.g. the EU's ESCO, about 3,000 occupations with
-  alternative names). That would also handle synonyms like "Backend Developer" = "Backend Engineer",
-  which rules can't.
-- Parse salary into `salary_min` / `salary_max` / `currency`.
-- Deduplicate across runs (a repost that arrives in a later file).
-- Write rejected records to a `rejected_jobs` table instead of only logging them.
-- Refuse a file that is mostly broken. Today only a file with zero valid records fails; a file where
-  10 of 5,000 records are valid would still mark every other job as removed. A guard such as "stop if
-  valid jobs drop below half of the active ones" would catch it.
+- Map titles onto an occupation taxonomy (e.g. ESCO), so synonyms like developer and engineer match.
+- Refuse a file that is mostly broken (today only a file with no valid record fails).
+- Deduplicate across runs, and keep rejected records in a table.
+- An outbox, or a sweeper, for applications left `queued` with no job.
+- Weighted users (weight 2 gets twice the share).
+- Keyset pagination and PostGIS, once there are millions of jobs.
